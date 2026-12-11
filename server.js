@@ -54,7 +54,7 @@ function requireVideoAdmin(req, res, next) {
 // The M-Pesa routes keep using the same db.data interface and callback logic.
 class SupabaseJsonAdapter {
   constructor(url, serviceKey) {
-    this.url = url.replace(/\\/+$/, "");
+    this.url = url.replace(/\/+$/, "");
     this.serviceKey = serviceKey;
   }
   headers(extra = {}) {
@@ -62,7 +62,15 @@ class SupabaseJsonAdapter {
   }
   async read() {
     const response = await axios.get(this.url + "/rest/v1/app_state?select=data&id=eq.1", { headers: this.headers() });
-    return response.data && response.data[0] ? response.data[0].data : null;
+    if (response.data && response.data[0]) return response.data[0].data;
+    // One-time migration: if the old Render/local db.json still exists, import it on first Supabase startup.
+    try {
+      const legacy = await fs.promises.readFile(path.join(__dirname, "db.json"), "utf8");
+      return JSON.parse(legacy);
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+      return null;
+    }
   }
   async write(data) {
     await axios.post(this.url + "/rest/v1/app_state?on_conflict=id", { id: 1, data, updated_at: new Date().toISOString() }, {
@@ -72,8 +80,12 @@ class SupabaseJsonAdapter {
 }
 const supabaseUrl = process.env.SUPABASE_URL;
 const supabaseServiceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+if ((supabaseUrl && !supabaseServiceKey) || (!supabaseUrl && supabaseServiceKey)) {
+  throw new Error("Set both SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY, or leave both empty for local-only development.");
+}
 const supabaseConfigured = Boolean(supabaseUrl && supabaseServiceKey);
 const adapter = supabaseConfigured ? new SupabaseJsonAdapter(supabaseUrl, supabaseServiceKey) : new JSONFile("db.json");
+console.log(supabaseConfigured ? "Persistence: Supabase database and storage enabled." : "WARNING: Using local db.json; data may be lost on Render restarts.");
 
 async function saveContestantPhoto(file) {
   if (!file) return "";
@@ -81,14 +93,14 @@ async function saveContestantPhoto(file) {
   const objectPath = "contestant-photo-" + Date.now() + "-" + crypto.randomBytes(6).toString("hex") + extension;
   if (supabaseConfigured) {
     const bucket = process.env.SUPABASE_STORAGE_BUCKET || "contestant-photos";
-    const uploadUrl = supabaseUrl.replace(/\\/+$/, "") + "/storage/v1/object/" + bucket + "/" + objectPath;
+    const uploadUrl = supabaseUrl.replace(/\/+$/, "") + "/storage/v1/object/" + bucket + "/" + objectPath;
     await axios.post(uploadUrl, file.buffer, { headers: {
       apikey: supabaseServiceKey,
       Authorization: "Bearer " + supabaseServiceKey,
       "Content-Type": file.mimetype || "image/jpeg",
       "x-upsert": "false"
     }, maxBodyLength: Infinity });
-    return supabaseUrl.replace(/\\/+$/, "") + "/storage/v1/object/public/" + bucket + "/" + objectPath;
+    return supabaseUrl.replace(/\/+$/, "") + "/storage/v1/object/public/" + bucket + "/" + objectPath;
   }
   const filename = objectPath;
   await fs.promises.writeFile(path.join(uploadsDir, filename), file.buffer);
