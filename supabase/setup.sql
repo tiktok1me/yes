@@ -7,6 +7,7 @@ create table if not exists public.app_state (
 );
 
 alter table public.app_state enable row level security;
+grant all on table public.app_state to service_role;
 -- No anon/authenticated policies are created: only the server-side service_role may access this table.
 
 insert into storage.buckets (id, name, public)
