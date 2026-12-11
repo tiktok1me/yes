@@ -20,7 +20,7 @@ const uploadsDir = path.join(__dirname, "uploads");
 fs.mkdirSync(uploadsDir, { recursive: true });
 app.use("/uploads", express.static(uploadsDir));
 const photoUpload = multer({
-  storage: multer.diskStorage({destination:(req,file,cb)=>cb(null,uploadsDir),filename:(req,file,cb)=>cb(null,"contestant-photo-"+Date.now()+"-"+crypto.randomBytes(5).toString("hex")+path.extname(file.originalname||".jpg").toLowerCase())}),
+  storage: multer.memoryStorage(),
   limits:{fileSize:8*1024*1024,files:1},
   fileFilter:(req,file,cb)=>file.mimetype&&file.mimetype.startsWith("image/")?cb(null,true):cb(new Error("Choose an image file."))
 });
@@ -50,7 +50,51 @@ function requireVideoAdmin(req, res, next) {
   next();
 }
 
-const adapter = new JSONFile("db.json");
+// Supabase stores the complete application state in one protected JSONB row.
+// The M-Pesa routes keep using the same db.data interface and callback logic.
+class SupabaseJsonAdapter {
+  constructor(url, serviceKey) {
+    this.url = url.replace(/\\/+$/, "");
+    this.serviceKey = serviceKey;
+  }
+  headers(extra = {}) {
+    return { apikey: this.serviceKey, Authorization: "Bearer " + this.serviceKey, ...extra };
+  }
+  async read() {
+    const response = await axios.get(this.url + "/rest/v1/app_state?select=data&id=eq.1", { headers: this.headers() });
+    return response.data && response.data[0] ? response.data[0].data : null;
+  }
+  async write(data) {
+    await axios.post(this.url + "/rest/v1/app_state?on_conflict=id", { id: 1, data, updated_at: new Date().toISOString() }, {
+      headers: this.headers({ "Content-Type": "application/json", Prefer: "resolution=merge-duplicates,return=minimal" })
+    });
+  }
+}
+const supabaseUrl = process.env.SUPABASE_URL;
+const supabaseServiceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+const supabaseConfigured = Boolean(supabaseUrl && supabaseServiceKey);
+const adapter = supabaseConfigured ? new SupabaseJsonAdapter(supabaseUrl, supabaseServiceKey) : new JSONFile("db.json");
+
+async function saveContestantPhoto(file) {
+  if (!file) return "";
+  const extension = path.extname(file.originalname || ".jpg").toLowerCase().replace(/[^.a-z0-9]/g, "").slice(0, 10) || ".jpg";
+  const objectPath = "contestant-photo-" + Date.now() + "-" + crypto.randomBytes(6).toString("hex") + extension;
+  if (supabaseConfigured) {
+    const bucket = process.env.SUPABASE_STORAGE_BUCKET || "contestant-photos";
+    const uploadUrl = supabaseUrl.replace(/\\/+$/, "") + "/storage/v1/object/" + bucket + "/" + objectPath;
+    await axios.post(uploadUrl, file.buffer, { headers: {
+      apikey: supabaseServiceKey,
+      Authorization: "Bearer " + supabaseServiceKey,
+      "Content-Type": file.mimetype || "image/jpeg",
+      "x-upsert": "false"
+    }, maxBodyLength: Infinity });
+    return supabaseUrl.replace(/\\/+$/, "") + "/storage/v1/object/public/" + bucket + "/" + objectPath;
+  }
+  const filename = objectPath;
+  await fs.promises.writeFile(path.join(uploadsDir, filename), file.buffer);
+  return "/uploads/" + filename;
+}
+
 const db = new Low(adapter, {
   contestants: [
     { id: 1, name: "ChatGPT Nova", icon: "🤖", votes: 0 },
@@ -338,7 +382,7 @@ app.post("/api/admin/contestants",requireVideoAdmin,photoUpload.single("photo"),
   await loadDb();if(db.data.contestants.length>=20)return res.status(400).json({error:"Maximum of 20 contestants reached."});
   const name=String(req.body.name||"").trim();if(!name)return res.status(400).json({error:"Enter a contestant name."});
   const id=db.data.contestants.reduce((m,c)=>Math.max(m,Number(c.id)||0),0)+1;
-  const c={id,name,icon:"⭐",votes:0,photoUrl:req.file?"/uploads/"+req.file.filename:""};db.data.contestants.push(c);await db.write();res.json({success:true,contestant:c});
+  let photoUrl="";try{if(req.file)photoUrl=await saveContestantPhoto(req.file);}catch(error){console.error("Contestant photo storage error:",error.response?.data||error.message);return res.status(502).json({error:"Could not save the picture to permanent storage. Check Supabase Storage setup."});}const c={id,name,icon:"⭐",votes:0,photoUrl};db.data.contestants.push(c);await db.write();res.json({success:true,contestant:c});
 });
 app.patch("/api/admin/contestants/:id",requireVideoAdmin,async(req,res)=>{
   await loadDb();const c=db.data.contestants.find(x=>Number(x.id)===Number(req.params.id));if(!c)return res.status(404).json({error:"Contestant not found."});
@@ -346,7 +390,7 @@ app.patch("/api/admin/contestants/:id",requireVideoAdmin,async(req,res)=>{
 });
 app.post("/api/admin/contestants/:id/photo",requireVideoAdmin,photoUpload.single("photo"),async(req,res)=>{
   await loadDb();const c=db.data.contestants.find(x=>Number(x.id)===Number(req.params.id));if(!c)return res.status(404).json({error:"Contestant not found."});
-  if(!req.file)return res.status(400).json({error:"Choose a picture."});c.photoUrl="/uploads/"+req.file.filename;await db.write();res.json({success:true});
+  if(!req.file)return res.status(400).json({error:"Choose a picture."});try{c.photoUrl=await saveContestantPhoto(req.file);}catch(error){console.error("Contestant photo storage error:",error.response?.data||error.message);return res.status(502).json({error:"Could not save the picture to permanent storage. Check Supabase Storage setup."});}await db.write();res.json({success:true,photoUrl:c.photoUrl});
 });
 app.delete("/api/admin/contestants/:id",requireVideoAdmin,async(req,res)=>{
   await loadDb();const n=db.data.contestants.length;db.data.contestants=db.data.contestants.filter(c=>Number(c.id)!==Number(req.params.id));if(n===db.data.contestants.length)return res.status(404).json({error:"Contestant not found."});await db.write();res.json({success:true});
